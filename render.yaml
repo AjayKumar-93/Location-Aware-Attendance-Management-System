@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: veltech-attendance-portal
+    runtime: node
+    buildCommand: npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: LAB_NAME
+        value: Main Laboratory
+      - key: LAB_LATITUDE
+        value: "13.1778"
+      - key: LAB_LONGITUDE
+        value: "80.0982"
+      - key: LAB_RADIUS_METERS
+        value: "50"
+      - key: SESSION_START
+        value: "00:00"
+      - key: SESSION_END
+        value: "23:59"
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_SECURE
+        value: "false"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false

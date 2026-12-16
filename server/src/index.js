@@ -1,4 +1,7 @@
 
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -11,6 +14,8 @@ import { db } from "./db.js";
 
 dotenv.config();
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 // Check Gmail settings without displaying private credentials
 console.log("Gmail configuration check:", {
   host: !!process.env.SMTP_HOST,
@@ -19,13 +24,24 @@ console.log("Gmail configuration check:", {
 });
 
 const app = express();
+app.set("trust proxy", 1);
 const PORT = Number(process.env.PORT || 4000);
 const JWT_SECRET =
   process.env.JWT_SECRET || "local-development-only-change-me";
 
-app.use(helmet());
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      ...helmet.contentSecurityPolicy.getDefaultDirectives(),
+      "style-src": ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      "font-src": ["'self'", "https://fonts.gstatic.com", "data:"]
+    }
+  }
+}));
 app.use(cors({
-  origin: process.env.CLIENT_ORIGIN || "http://localhost:5173"
+  origin: process.env.CLIENT_ORIGIN
+    ? process.env.CLIENT_ORIGIN.split(",").map((s) => s.trim())
+    : true
 }));
 app.use(express.json({ limit: "20kb" }));
 app.use("/api", rateLimit({
@@ -33,14 +49,39 @@ app.use("/api", rateLimit({
   limit: 300
 }));
 
-const lab = () => ({
-  name: process.env.LAB_NAME || "Main Laboratory",
-  latitude: Number(process.env.LAB_LATITUDE),
-  longitude: Number(process.env.LAB_LONGITUDE),
-  radius: Number(process.env.LAB_RADIUS_METERS || 50)
-});
+const dateKey = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
-const dateKey = () => new Date().toISOString().slice(0, 10);
+function getActiveLocations() {
+  return db.prepare(`
+    SELECT id, name, latitude, longitude, radius_m, is_active, created_at
+    FROM locations
+    WHERE is_active = 1
+    ORDER BY id ASC
+  `).all();
+}
+
+function validateLocationInput({ name, latitude, longitude, radius }) {
+  const cleanName = String(name || "").trim();
+  const lat = Number(latitude);
+  const lng = Number(longitude);
+  const rad = radius === undefined || radius === "" ? 50 : Number(radius);
+
+  if (!cleanName) {
+    return { error: "Location name is required" };
+  }
+  if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+    return { error: "Latitude must be a valid number between -90 and 90" };
+  }
+  if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+    return { error: "Longitude must be a valid number between -180 and 180" };
+  }
+  if (!Number.isFinite(rad) || rad <= 0 || rad > 50000) {
+    return { error: "Radius must be between 1 and 50000 meters" };
+  }
+
+  return { name: cleanName, latitude: lat, longitude: lng, radius: rad };
+}
 
 function distanceMeters(lat1, lon1, lat2, lon2) {
   const rad = x => x * Math.PI / 180;
@@ -57,6 +98,31 @@ function distanceMeters(lat1, lon1, lat2, lon2) {
     Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+const VELTECH_STUDENT_EMAIL_RE = /^vtu\d{4,6}@veltech\.edu\.in$/i;
+const VELTECH_EMAIL_MSG =
+  "Only Vel Tech student emails (vtu + 4 to 6 digits + @veltech.edu.in, e.g. vtu12345@veltech.edu.in) are allowed.";
+
+function signUserResponse(user) {
+  const token = jwt.sign({
+    id: user.id,
+    role: user.role,
+    name: user.name,
+    email: user.email
+  }, JWT_SECRET, { expiresIn: "8h" });
+
+  return {
+    token,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      studentId: user.student_id,
+      department: user.department
+    }
+  };
+}
+
 function auth(req, res, next) {
   const token = (req.headers.authorization || "")
     .replace(/^Bearer\s+/i, "");
@@ -68,7 +134,16 @@ function auth(req, res, next) {
   }
 
   try {
-    req.user = jwt.verify(token, JWT_SECRET);
+    const payload = jwt.verify(token, JWT_SECRET);
+    const dbUser = db.prepare(
+      "SELECT id, role, name, email FROM users WHERE id=?"
+    ).get(payload.id);
+    if (!dbUser) {
+      return res.status(401).json({
+        error: "User account no longer exists"
+      });
+    }
+    req.user = dbUser;
     next();
   } catch {
     return res.status(401).json({
@@ -106,9 +181,11 @@ app.post("/api/auth/login", (req, res) => {
     });
   }
 
+  const cleanEmail = String(email).trim().toLowerCase();
+
   const user = db.prepare(
     "SELECT * FROM users WHERE email=?"
-  ).get(String(email).trim().toLowerCase());
+  ).get(cleanEmail);
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
     return res.status(401).json({
@@ -116,37 +193,98 @@ app.post("/api/auth/login", (req, res) => {
     });
   }
 
-  const token = jwt.sign({
-    id: user.id,
-    role: user.role,
-    name: user.name,
-    email: user.email
-  }, JWT_SECRET, { expiresIn: "8h" });
+  if (user.role === "student" && !VELTECH_STUDENT_EMAIL_RE.test(user.email)) {
+    return res.status(403).json({
+      error: VELTECH_EMAIL_MSG
+    });
+  }
 
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      studentId: user.student_id,
-      department: user.department
-    }
-  });
+  res.json(signUserResponse(user));
+});
+
+// Student self-registration
+app.post("/api/auth/register", (req, res) => {
+  const { name, email, password, studentId, department } = req.body || {};
+
+  const cleanName = String(name || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const cleanStudentId = String(studentId || "").trim();
+  const cleanDepartment = String(department || "").trim();
+
+  if (!cleanName || !cleanEmail || !password || !cleanStudentId) {
+    return res.status(400).json({
+      error: "Full name, Vel Tech email, student ID, and password are required"
+    });
+  }
+
+  if (!VELTECH_STUDENT_EMAIL_RE.test(cleanEmail)) {
+    return res.status(400).json({
+      error: VELTECH_EMAIL_MSG
+    });
+  }
+
+  if (String(password).length < 6) {
+    return res.status(400).json({
+      error: "Password must be at least 6 characters"
+    });
+  }
+
+  try {
+    const result = db.prepare(`
+      INSERT INTO users(
+        name, email, password_hash,
+        student_id, department, role
+      )
+      VALUES (?, ?, ?, ?, ?, 'student')
+    `).run(
+      cleanName,
+      cleanEmail,
+      bcrypt.hashSync(String(password), 10),
+      cleanStudentId,
+      cleanDepartment
+    );
+
+    const user = db.prepare("SELECT * FROM users WHERE id=?").get(result.lastInsertRowid);
+    log(user.id, "STUDENT_REGISTERED", `${cleanStudentId} (${cleanEmail})`);
+
+    res.status(201).json(signUserResponse(user));
+  } catch {
+    res.status(409).json({
+      error: "An account with this email or student ID already exists"
+    });
+  }
 });
 
 // Current user
 app.get("/api/me", auth, (req, res) => {
-  res.json({ user: req.user });
+  const user = db.prepare(
+    "SELECT id, name, email, role, student_id AS studentId, department FROM users WHERE id=?"
+  ).get(req.user.id);
+
+  if (!user) {
+    return res.status(401).json({ error: "User no longer exists" });
+  }
+
+  res.json({ user });
 });
 
-// Laboratory information
-app.get("/api/lab", auth, (req, res) => {
-  const l = lab();
+// Active campus location information
+app.get("/api/lab", auth, (_req, res) => {
+  const active = getActiveLocations();
+  const activeLocations = active.map((loc) => ({
+    id: loc.id,
+    name: loc.name,
+    radius: loc.radius_m
+  }));
+
   res.json({
-    name: l.name,
-    radius: l.radius
+    name: activeLocations.length === 1
+      ? activeLocations[0].name
+      : activeLocations.length > 1
+        ? `${activeLocations.length} active campus locations`
+        : "No active location",
+    radius: activeLocations[0]?.radius ?? null,
+    activeLocations
   });
 });
 
@@ -155,6 +293,12 @@ app.post("/api/attendance/mark", auth, (req, res) => {
   if (req.user.role !== "student") {
     return res.status(403).json({
       error: "Only students can mark attendance"
+    });
+  }
+
+  if (!VELTECH_STUDENT_EMAIL_RE.test(req.user.email || "")) {
+    return res.status(403).json({
+      error: VELTECH_EMAIL_MSG
     });
   }
 
@@ -173,29 +317,20 @@ app.post("/api/attendance/mark", auth, (req, res) => {
     });
   }
 
-  const l = lab();
+  const now = new Date();
+  const start = (process.env.SESSION_START || "00:00").split(":").map(Number);
+  const end = (process.env.SESSION_END || "23:59").split(":").map(Number);
+  const startMin = (Number.isFinite(start[0]) ? start[0] : 0) * 60 + (Number.isFinite(start[1]) ? start[1] : 0);
+  const endMin = (Number.isFinite(end[0]) ? end[0] : 23) * 60 + (Number.isFinite(end[1]) ? end[1] : 59);
+  const minutes = now.getHours() * 60 + now.getMinutes();
 
-  if (!Number.isFinite(l.latitude) ||
-      !Number.isFinite(l.longitude)) {
-    return res.status(500).json({
-      error: "Lab coordinates are not configured in server/.env"
-    });
-  }
-
-  const dist = distanceMeters(
-    latitude,
-    longitude,
-    l.latitude,
-    l.longitude
-  );
-
-  if (dist > l.radius) {
+  if (minutes < startMin || minutes > endMin) {
     return res.status(403).json({
-      error: `Outside the authorized lab area. Approximate distance: ${Math.round(dist)} m; allowed: ${l.radius} m.`
+      error: "Attendance session is currently closed"
     });
   }
 
-  const today = dateKey();
+  const today = dateKey(now);
 
   const existing = db.prepare(
     "SELECT id FROM attendance WHERE user_id=? AND attendance_date=?"
@@ -207,50 +342,62 @@ app.post("/api/attendance/mark", auth, (req, res) => {
     });
   }
 
-  const now = new Date();
+  const activeLocations = getActiveLocations();
 
-  const start = (process.env.SESSION_START || "00:00")
-    .split(":").map(Number);
+  if (!activeLocations.length) {
+    return res.status(503).json({
+      error: "No active campus location is configured. Please ask an admin to activate a location."
+    });
+  }
 
-  const end = (process.env.SESSION_END || "23:59")
-    .split(":").map(Number);
+  let nearest = null;
+  let matched = null;
 
-  const minutes = now.getHours() * 60 + now.getMinutes();
+  for (const loc of activeLocations) {
+    const dist = distanceMeters(latitude, longitude, loc.latitude, loc.longitude);
+    if (!nearest || dist < nearest.dist) {
+      nearest = { ...loc, dist };
+    }
+    if (dist <= loc.radius_m && (!matched || dist < matched.dist)) {
+      matched = { ...loc, dist };
+    }
+  }
 
-  if (
-    minutes < start[0] * 60 + start[1] ||
-    minutes > end[0] * 60 + end[1]
-  ) {
+  if (!matched) {
     return res.status(403).json({
-      error: "Attendance session is currently closed"
+      error: `Outside the authorized campus area. Nearest active location: ${nearest.name} (~${Math.round(nearest.dist)} m away; allowed: ${Math.round(nearest.radius_m)} m).`
     });
   }
 
   db.prepare(`
     INSERT INTO attendance(
       user_id, attendance_date, attendance_time,
-      latitude, longitude, distance_m, status
+      latitude, longitude, distance_m, status,
+      location_id, location_name
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     req.user.id,
     today,
     now.toISOString(),
     latitude,
     longitude,
-    dist,
-    "present"
+    matched.dist,
+    "present",
+    matched.id,
+    matched.name
   );
 
   log(
     req.user.id,
     "ATTENDANCE_MARKED",
-    `distance_m=${Math.round(dist)}`
+    `location=${matched.name}; distance_m=${Math.round(matched.dist)}`
   );
 
   res.json({
     message: "Attendance marked successfully",
-    distanceMeters: Math.round(dist),
+    locationName: matched.name,
+    distanceMeters: Math.round(matched.dist),
     date: today
   });
 });
@@ -258,13 +405,149 @@ app.post("/api/attendance/mark", auth, (req, res) => {
 // Student attendance history
 app.get("/api/attendance/mine", auth, (req, res) => {
   const rows = db.prepare(`
-    SELECT attendance_date, attendance_time, distance_m, status
+    SELECT attendance_date, attendance_time, distance_m, status, location_name
     FROM attendance
     WHERE user_id=?
     ORDER BY attendance_date DESC
   `).all(req.user.id);
 
   res.json({ records: rows });
+});
+
+// Admin: list campus locations
+app.get("/api/admin/locations", auth, adminOnly, (_req, res) => {
+  const locations = db.prepare(`
+    SELECT id, name, latitude, longitude, radius_m, is_active, created_at
+    FROM locations
+    ORDER BY is_active DESC, id ASC
+  `).all();
+
+  res.json({ locations });
+});
+
+// Admin: create campus location
+app.post("/api/admin/locations", auth, adminOnly, (req, res) => {
+  const parsed = validateLocationInput(req.body || {});
+  if (parsed.error) {
+    return res.status(400).json({ error: parsed.error });
+  }
+
+  const makeActive = req.body?.makeActive !== false;
+  const exclusive = req.body?.exclusive !== false;
+
+  const insertTx = db.transaction(() => {
+    if (makeActive && exclusive) {
+      db.prepare("UPDATE locations SET is_active = 0").run();
+    }
+    const result = db.prepare(`
+      INSERT INTO locations(name, latitude, longitude, radius_m, is_active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      parsed.name,
+      parsed.latitude,
+      parsed.longitude,
+      parsed.radius,
+      makeActive ? 1 : 0,
+      new Date().toISOString()
+    );
+    return result.lastInsertRowid;
+  });
+
+  const newId = insertTx();
+  const location = db.prepare("SELECT * FROM locations WHERE id=?").get(newId);
+
+  log(
+    req.user.id,
+    "LOCATION_CREATED",
+    `id=${newId}; name=${parsed.name}; active=${makeActive}`
+  );
+
+  res.status(201).json({ message: "Location created", location });
+});
+
+// Admin: update campus location
+app.put("/api/admin/locations/:id", auth, adminOnly, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  if (!existing) {
+    return res.status(404).json({ error: "Location not found" });
+  }
+
+  const parsed = validateLocationInput(req.body || {});
+  if (parsed.error) {
+    return res.status(400).json({ error: parsed.error });
+  }
+
+  db.prepare(`
+    UPDATE locations
+    SET name=?, latitude=?, longitude=?, radius_m=?
+    WHERE id=?
+  `).run(parsed.name, parsed.latitude, parsed.longitude, parsed.radius, id);
+
+  const location = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  log(req.user.id, "LOCATION_UPDATED", `id=${id}; name=${parsed.name}`);
+
+  res.json({ message: "Location updated", location });
+});
+
+// Admin: activate (switch to or add) campus location
+app.post("/api/admin/locations/:id/activate", auth, adminOnly, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  if (!existing) {
+    return res.status(404).json({ error: "Location not found" });
+  }
+
+  const exclusive = req.body?.exclusive !== false;
+
+  db.transaction(() => {
+    if (exclusive) {
+      db.prepare("UPDATE locations SET is_active = 0").run();
+    }
+    db.prepare("UPDATE locations SET is_active = 1 WHERE id=?").run(id);
+  })();
+
+  const location = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  log(
+    req.user.id,
+    "LOCATION_ACTIVATED",
+    `id=${id}; name=${existing.name}; exclusive=${exclusive}`
+  );
+
+  res.json({
+    message: exclusive
+      ? `Active location switched to ${existing.name}`
+      : `${existing.name} added to active locations`,
+    location
+  });
+});
+
+// Admin: deactivate campus location
+app.post("/api/admin/locations/:id/deactivate", auth, adminOnly, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  if (!existing) {
+    return res.status(404).json({ error: "Location not found" });
+  }
+
+  db.prepare("UPDATE locations SET is_active = 0 WHERE id=?").run(id);
+  log(req.user.id, "LOCATION_DEACTIVATED", `id=${id}; name=${existing.name}`);
+
+  res.json({ message: `${existing.name} deactivated` });
+});
+
+// Admin: delete campus location
+app.delete("/api/admin/locations/:id", auth, adminOnly, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM locations WHERE id=?").get(id);
+  if (!existing) {
+    return res.status(404).json({ error: "Location not found" });
+  }
+
+  db.prepare("DELETE FROM locations WHERE id=?").run(id);
+  log(req.user.id, "LOCATION_DELETED", `id=${id}; name=${existing.name}`);
+
+  res.json({ message: "Location deleted" });
 });
 
 // Admin attendance summary
@@ -285,13 +568,23 @@ app.get("/api/admin/summary", auth, adminOnly, (req, res) => {
     SELECT
       u.id, u.name, u.email, u.student_id, u.department,
       CASE WHEN a.id IS NULL THEN 'absent' ELSE 'present' END AS status,
-      a.attendance_time
+      a.attendance_time,
+      a.location_name,
+      a.distance_m
     FROM users u
     LEFT JOIN attendance a
       ON a.user_id=u.id AND a.attendance_date=?
     WHERE u.role='student'
     ORDER BY u.name
   `).all(date);
+
+  const activeLocations = getActiveLocations().map((loc) => ({
+    id: loc.id,
+    name: loc.name,
+    radius_m: loc.radius_m,
+    latitude: loc.latitude,
+    longitude: loc.longitude
+  }));
 
   res.json({
     date,
@@ -301,20 +594,34 @@ app.get("/api/admin/summary", auth, adminOnly, (req, res) => {
     percentage: total
       ? Math.round(present / total * 100)
       : 0,
+    activeLocations,
     students
   });
 });
 
-// List students
-app.get("/api/admin/students", auth, adminOnly, (_req, res) => {
+// List students with attendance status for date
+app.get("/api/admin/students", auth, adminOnly, (req, res) => {
+  const date = String(req.query.date || dateKey());
   const students = db.prepare(`
-    SELECT id, name, email, student_id, department
-    FROM users
-    WHERE role='student'
-    ORDER BY name
-  `).all();
+    SELECT
+      u.id, u.name, u.email, u.student_id, u.department,
+      CASE WHEN a.id IS NULL THEN 'absent' ELSE 'present' END AS status,
+      a.attendance_time,
+      a.location_name
+    FROM users u
+    LEFT JOIN attendance a
+      ON a.user_id=u.id AND a.attendance_date=?
+    WHERE u.role='student'
+    ORDER BY u.name
+  `).all(date);
 
-  res.json({ students });
+  const presentCount = students.filter((s) => s.status === "present").length;
+  res.json({
+    date,
+    presentCount,
+    absentCount: students.length - presentCount,
+    students
+  });
 });
 
 // Add student
@@ -327,9 +634,20 @@ app.post("/api/admin/students", auth, adminOnly, (req, res) => {
     department
   } = req.body || {};
 
-  if (!name || !email || !password || !studentId) {
+  const cleanName = String(name || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  const cleanStudentId = String(studentId || "").trim();
+  const cleanDepartment = String(department || "").trim();
+
+  if (!cleanName || !cleanEmail || !password || !cleanStudentId) {
     return res.status(400).json({
       error: "Name, email, password and student ID are required"
+    });
+  }
+
+  if (!VELTECH_STUDENT_EMAIL_RE.test(cleanEmail)) {
+    return res.status(400).json({
+      error: VELTECH_EMAIL_MSG
     });
   }
 
@@ -341,14 +659,14 @@ app.post("/api/admin/students", auth, adminOnly, (req, res) => {
       )
       VALUES (?, ?, ?, ?, ?, 'student')
     `).run(
-      name,
-      email.trim().toLowerCase(),
+      cleanName,
+      cleanEmail,
       bcrypt.hashSync(password, 10),
-      studentId,
-      department || ""
+      cleanStudentId,
+      cleanDepartment
     );
 
-    log(req.user.id, "STUDENT_CREATED", studentId);
+    log(req.user.id, "STUDENT_CREATED", `${cleanStudentId} (${cleanEmail})`);
 
     res.status(201).json({
       id: result.lastInsertRowid,
@@ -359,6 +677,31 @@ app.post("/api/admin/students", auth, adminOnly, (req, res) => {
       error: "Email or student ID already exists"
     });
   }
+});
+
+// Remove student
+app.delete("/api/admin/students/:id", auth, adminOnly, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare(
+    "SELECT id, name, email, student_id, role FROM users WHERE id=?"
+  ).get(id);
+
+  if (!existing || existing.role !== "student") {
+    return res.status(404).json({ error: "Student not found" });
+  }
+
+  db.transaction(() => {
+    db.prepare("DELETE FROM attendance WHERE user_id=?").run(id);
+    db.prepare("DELETE FROM users WHERE id=?").run(id);
+  })();
+
+  log(
+    req.user.id,
+    "STUDENT_DELETED",
+    `${existing.student_id || existing.id} (${existing.email})`
+  );
+
+  res.json({ message: `Removed student ${existing.name}` });
 });
 
 // Send absent reminder emails
@@ -462,6 +805,16 @@ Laboratory Administration`
     total: absent.length
   });
 });
+
+// Serve built React frontend in production
+const clientDist = path.resolve(__dirname, "../../client/dist");
+if (fs.existsSync(clientDist)) {
+  app.use(express.static(clientDist));
+  app.get("*", (req, res, next) => {
+    if (req.path.startsWith("/api")) return next();
+    res.sendFile(path.join(clientDist, "index.html"));
+  });
+}
 
 // Error handler
 app.use((err, _req, res, _next) => {

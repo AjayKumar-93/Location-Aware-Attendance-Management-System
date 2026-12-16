@@ -97,3 +97,18 @@ Important:
 - Location inaccurate indoors: move near a window or use the in-lab QR enhancement.
 - Email not configured: attendance still works; reminder endpoint reports that SMTP is not configured.
 - Port in use: change `PORT` in `server/.env` or stop the other process.
+
+## 6. Deploy to Render or Railway (HTTPS)
+
+Browser GPS geolocation requires **HTTPS** on public URLs. The repository is configured to build and serve both the React frontend and Express API from a single Node.js web service:
+
+- Root build command: `npm run build`
+- Root start command: `npm start`
+- Health check path: `/api/health`
+- `render.yaml` is included for Render Blueprint deploys.
+
+### Render / Railway steps
+1. Create a new **Web Service** (Render) or **New Project → Deploy from GitHub repo** (Railway) pointing to your GitHub repository.
+2. Set **Build Command** to `npm run build` and **Start Command** to `npm start` (Render Blueprint reads `render.yaml` automatically).
+3. Configure environment variables (`JWT_SECRET`, `LAB_NAME`, `LAB_LATITUDE`, `LAB_LONGITUDE`, `LAB_RADIUS_METERS`, `SESSION_START`, `SESSION_END`, and optional `SMTP_*`).
+4. **Database persistence:** Set `DB_PATH=/var/data/attendance.sqlite` and attach a persistent disk/volume at `/var/data` (required if you want SQLite records preserved across restarts/redeploys).
